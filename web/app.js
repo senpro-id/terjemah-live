@@ -76,6 +76,7 @@ async function initApp() {
   await loadAppSettings();
   await refreshProviderKeyStatus();
   setupTauriStreams();
+  pulihkanSesi();
 }
 
 // 1. SETUP EVENT LISTENERS
@@ -108,7 +109,9 @@ function setupEventListeners() {
   }
 
   // Bersihkan Riwayat
-  btnClear.addEventListener("click", clearTranscriptFeed);
+  btnClear.addEventListener("click", () => {
+    if (!meetingHistory.length || confirm("Hapus seluruh percakapan dan notulennya?")) clearTranscriptFeed();
+  });
   btnMiniClear.addEventListener("click", clearTranscriptFeed);
 
   // Modal Pengaturan Provider
@@ -216,7 +219,7 @@ function updateToolbarProviderBadge() {
   const map = {
     groq: "⚡ STT: Groq Whisper (Gratis)",
     deepgram: "🎙️ STT: Deepgram Nova-2 ($200 Saldo)",
-    gemini: "✨ STT: Google Gemini 2.0 (Free)",
+    gemini: "✨ STT: Google Gemini (Gratis)",
     openai: "🌐 STT: OpenAI Whisper (Berbayar)",
     offline: "💻 STT: 100% Offline Lokal",
   };
@@ -582,6 +585,8 @@ function setupTauriStreams() {
         id: textId,
         time: new Date().toLocaleTimeString(),
       });
+      if (!notulen.mulai) notulen.mulai = Date.now();
+      simpanSesi();
     }
   });
 
@@ -648,6 +653,9 @@ function clearTranscriptFeed() {
   miniSubEn.textContent = "Waiting for speech...";
   miniSubId.textContent = "Menunggu pembicara bahasa Inggris...";
   meetingHistory = [];
+  notulen = { teks: "", jumlah: 0, mulai: 0 };
+  summaryText.value = "";
+  localStorage.removeItem(K_HISTORY);
   currentBubbleEl = null;
 }
 
@@ -756,47 +764,95 @@ async function activateLicenseKey() {
 // =============================================================================
 // MODAL NOTULENSI RAPAT (.DOCX & .TXT)
 // =============================================================================
-async function openMeetingSummaryModal() {
-  showModal(summaryModal);
+const btnRegenerate = document.getElementById("btnRegenerate");
+const summaryStatus = document.getElementById("summaryStatus");
+const K_HISTORY = "tl_history"; // percakapan & notulen terakhir, agar tidak hilang saat halaman dimuat ulang
+let notulen = { teks: "", jumlah: 0, mulai: 0 }; // jumlah = banyaknya ucapan saat notulen dibuat
+let sedangMenyusun = false;
 
+function simpanSesi() {
+  try { localStorage.setItem(K_HISTORY, JSON.stringify({ meetingHistory, notulen })); }
+  catch (err) { console.error("Percakapan gagal disimpan:", err); }
+}
+
+function pulihkanSesi() {
+  let d = null;
+  try { d = JSON.parse(localStorage.getItem(K_HISTORY)); } catch { /* data rusak: mulai dari kosong */ }
+  if (!d || !Array.isArray(d.meetingHistory) || !d.meetingHistory.length) return;
+  meetingHistory = d.meetingHistory;
+  notulen = Object.assign(notulen, d.notulen);
+  meetingHistory.forEach(m => createOrUpdateFeedBubble(m.en || "", m.id || ""));
+  if (currentBubbleEl) currentBubbleEl.classList.remove("active-bubble");
+  currentBubbleEl = null;
+}
+
+listen("summary_progress", (event) => { if (summaryStatus) summaryStatus.textContent = String(event.payload); });
+
+function openMeetingSummaryModal() {
+  showModal(summaryModal);
+  if (sedangMenyusun) return; // proses tetap berjalan walau jendela sempat ditutup
   if (meetingHistory.length === 0) {
-    summaryText.value = "Belum ada riwayat percakapan yang tercatat.\nMulai sesi terjemah terlebih dahulu untuk menghasilkan percakapan rapat.";
+    summaryText.value = "";
+    tampilStatus("Belum ada percakapan yang tercatat. Mulai sesi terjemah dulu.", "warn");
+    btnRegenerate.classList.add("hidden");
     return;
   }
+  btnRegenerate.classList.remove("hidden");
+  // Tidak ada ucapan baru: pakai notulen yang sudah jadi (hemat jatah, suntingan Anda tidak hilang)
+  if (notulen.teks && notulen.jumlah === meetingHistory.length) {
+    summaryText.value = notulen.teks;
+    tampilStatus("", "");
+    return;
+  }
+  susunNotulen();
+}
 
+function tampilStatus(teks, jenis) {
+  const el = document.getElementById("summaryMsg");
+  el.textContent = teks;
+  el.className = "key-hint-status " + jenis + (teks ? "" : " hidden");
+}
+
+async function susunNotulen() {
+  if (sedangMenyusun || !meetingHistory.length) return;
+  sedangMenyusun = true;
+  btnRegenerate.disabled = true;
+  const jumlah = meetingHistory.length, mulai = notulen.mulai;
+  summaryStatus.textContent = "Menyusun notulen…";
   summaryLoading.classList.remove("hidden");
-  summaryText.value = "";
-
-  // Pisahkan transkrip bahasa Inggris dan terjemahan Indonesia.
-  const enTranscript = meetingHistory.map(m => m.en).filter(Boolean).join("\n");
-  const idTranscript = meetingHistory.map(m => m.id).filter(Boolean).join("\n");
-
+  tampilStatus("", "");
   try {
-    const summary = await invoke("generate_meeting_summary", {
-      enTranscript: enTranscript,
-      idTranscript: idTranscript,
+    const hasil = await invoke("generate_meeting_summary", {
+      enTranscript: meetingHistory.map(m => m.en).filter(Boolean).join("\n"),
+      idTranscript: meetingHistory.map(m => m.id).filter(Boolean).join("\n"),
+      waktu: mulai ? new Date(mulai).toLocaleString("id-ID", { dateStyle: "full", timeStyle: "short" }) : "",
     });
-    summaryLoading.classList.add("hidden");
-    summaryText.value = (summary && summary.trim()) ? summary : "";
+    if (notulen.mulai === mulai) { // percakapan belum dihapus selama proses
+      notulen.teks = summaryText.value = hasil;
+      notulen.jumlah = jumlah;
+      simpanSesi();
+      tampilStatus("✓ Notulen selesai. Periksa nama, angka, dan keputusan sebelum dibagikan.", "ok");
+    }
   } catch (err) {
+    console.error("Gagal membuat notulen:", err);
+    const pesan = (typeof err === "string") ? err : ((err && err.message) || String(err));
+    if (!summaryText.value && notulen.teks) summaryText.value = notulen.teks;
+    tampilStatus("Notulen belum jadi. " + pesan + " Percakapan Anda tetap tersimpan; klik “Buat Ulang” untuk mencoba lagi.", "err");
+  } finally {
+    sedangMenyusun = false;
+    btnRegenerate.disabled = false;
     summaryLoading.classList.add("hidden");
-    console.error("Gagal generate ringkasan AI:", err);
-    // Tampilkan pesan kegagalan yang sebenarnya agar mudah didiagnosis.
-    const pesanAsli = (typeof err === "string") ? err : ((err && err.message) ? err.message : String(err));
-    summaryText.value = [
-      "# NOTULENSI RAPAT",
-      "",
-      `⚠️ **Gagal membuat notulen: ${pesanAsli}**`,
-      "",
-      "Kemungkinan penyebab:",
-      "1. API Key provider ringkasan belum tersimpan atau tidak valid — buka menu ⚙️ Pengaturan Provider.",
-      "2. Kuota API habis / kunci ditolak server (401, 403, 429).",
-      "3. Koneksi internet terputus saat proses berjalan.",
-      "",
-      "Catatan: versi web memerlukan API Key; mode 100% offline tidak tersedia di browser.",
-    ].join("\n");
   }
 }
+
+btnRegenerate.addEventListener("click", () => {
+  if (summaryText.value.trim() && !confirm("Buat ulang notulen? Teks yang sekarang akan diganti.")) return;
+  susunNotulen();
+});
+summaryText.addEventListener("input", () => {
+  if (sedangMenyusun || !meetingHistory.length) return;
+  notulen.teks = summaryText.value; notulen.jumlah = meetingHistory.length; simpanSesi();
+});
 
 // Membangun Notulensi Rapat terstruktur secara lokal (tanpa AI/kuota)
 function buildLocalSummary() {

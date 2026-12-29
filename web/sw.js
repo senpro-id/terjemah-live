@@ -1,6 +1,6 @@
 // Service worker: simpan kerangka aplikasi (app-shell) agar cepat dibuka.
 // Data percakapan, API key, dan lisensi tidak pernah di-cache (tersimpan di localStorage).
-const C = 'tl-web-v1.0';
+const C = 'tl-web-v1.1';
 const ASSETS = ['index.html', 'style.css', 'app.js', 'web.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {

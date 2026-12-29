@@ -102,6 +102,7 @@ function markdownToDocx(md) {
     if (!s) continue;
     if (s.startsWith('# ')) body += dPara(dRuns(s.slice(2), true, 32), '<w:spacing w:after="200"/><w:jc w:val="center"/>');
     else if (s.startsWith('## ')) body += dPara(dRuns(s.slice(3), true, 26), '<w:keepNext/><w:spacing w:before="240" w:after="80"/>');
+    else if (/^#{3,6} /.test(s)) body += dPara(dRuns(s.replace(/^#+ /, ''), true, 23), '<w:keepNext/><w:spacing w:before="160" w:after="60"/>');
     else if (s.startsWith('- ') || s.startsWith('* ')) body += dPara(dRuns('• ' + s.slice(2), false, null), '<w:ind w:left="360" w:hanging="240"/>');
     else body += dPara(dRuns(s, false, null), '<w:spacing w:after="80"/>');
   }
@@ -223,7 +224,25 @@ function isHallucination(txt) {
   return false;
 }
 
-const pure = { crc32, zipStore, markdownToDocx, markdownToPdf, isHallucination };
+/** Membagi transkrip di akhir baris (atau kalimat/kata bila barisnya sangat panjang). */
+function bagiTeks(t, maks) {
+  const out = []; let sisa = t;
+  while (sisa.length > maks) {
+    const jendela = sisa.slice(0, maks); let p = Math.max(jendela.lastIndexOf('\n'), 0);
+    if (p < maks * 0.5) p = Math.max(p, jendela.lastIndexOf('. ') + 1, 0);
+    if (p < maks * 0.5) p = jendela.lastIndexOf(' '); if (p <= 0) p = maks;
+    out.push(sisa.slice(0, p).trim()); sisa = sisa.slice(p).trim();
+  }
+  if (sisa) out.push(sisa); return out;
+}
+/** Header retry-after / "Please try again in 7m12.5s" / "retry in 30s" -> milidetik */
+function lamaTunggu(header, teks) {
+  const h = parseFloat(header); if (h > 0) return h * 1000;
+  const m = /(?:try again|retry) in\s+(?:(\d+)h)?\s*(?:(\d+)m(?!s))?\s*(?:([\d.]+)(ms|s))?/i.exec(teks || ''); if (!m) return 0;
+  return (+(m[1] || 0) * 3600 + +(m[2] || 0) * 60 + (m[4] === 'ms' ? +m[3] / 1000 : +(m[3] || 0))) * 1000;
+}
+
+const pure = { bagiTeks, lamaTunggu, crc32, zipStore, markdownToDocx, markdownToPdf, isHallucination };
 if (typeof module !== 'undefined' && module.exports) module.exports = pure;
 if (typeof window === 'undefined') return;
 
@@ -387,7 +406,7 @@ async function sttChunk(provider, blob, mime, signal) {
 
   if (provider === 'gemini') {
     const b64 = await blobToBase64(blob);
-    const r = await fetch(`${GEMINI}/models/gemini-2.0-flash:generateContent`, {
+    const r = await fetch(`${GEMINI}/models/${MODEL_LLM.gemini[0]}:generateContent`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
       body: JSON.stringify({
@@ -432,46 +451,17 @@ async function translateToId(text) {
     if (r.ok) {
       const v = await r.json();
       const t = v && v.responseData && v.responseData.translatedText;
-      if (t && String(t).trim()) return String(t).trim();
+      // saat jatah harian habis, layanan ini mengirim pesan peringatan di tempat terjemahan
+      if (t && String(t).trim() && Number(v.responseStatus || 200) === 200 && !/MYMEMORY WARNING|QUERY LENGTH LIMIT/i.test(t)) return String(t).trim();
     }
   } catch { /* lanjut ke fallback LLM */ }
 
-  // 2) Fallback LLM memakai provider LLM yang kuncinya tersedia
-  try {
-    const s = readSettings();
-    const prov = pickSummaryProvider(s);
-    const key = prov ? getKey(prov) : null;
-    if (key && prov) {
-      const system = 'Terjemahkan teks berikut ke Bahasa Indonesia yang natural. Keluarkan HANYA hasil terjemahan tanpa penjelasan: ' + text;
-      if (prov === 'gemini') {
-        const r = await fetch(`${GEMINI}/models/gemini-2.0-flash:generateContent`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-          body: JSON.stringify({ contents: [{ parts: [{ text: system }] }], generationConfig: { temperature: 0 } }),
-        });
-        const v = await r.json().catch(() => ({}));
-        if (r.ok) {
-          const c = (((v.candidates || [])[0] || {}).content) || {};
-          const t = c.parts ? c.parts.map(p => p.text || '').join('') : '';
-          if (t && t.trim()) return t.trim();
-        }
-      } else {
-        const base = PROVIDER_BASE[prov] || PROVIDER_BASE.groq;
-        const model = prov === 'openai' ? 'gpt-4o-mini' : 'llama-3.1-8b-instant';
-        const r = await fetch(`${base}/chat/completions`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
-          body: JSON.stringify({ model, temperature: 0, messages: [{ role: 'system', content: system }, { role: 'user', content: text }] }),
-        });
-        const v = await r.json().catch(() => ({}));
-        if (r.ok) {
-          const t = (((v.choices || [])[0] || {}).message || {}).content;
-          if (t && t.trim()) return t.trim();
-        }
-      }
-    }
-  } catch { /* semua fallback gagal */ }
-
+  // 2) Cadangan: AI yang kuncinya tersedia
+  for (const prov of penyediaLLM()) {
+    const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 8000);
+    try { return await tanyaAI(prov, MODEL_LLM[prov][MODEL_LLM[prov].length - 1], getKey(prov), 'Terjemahkan teks pengguna ke Bahasa Indonesia yang natural. Keluarkan HANYA hasil terjemahannya.', text, 600, ctl.signal); }
+    catch { /* coba penyedia berikutnya */ } finally { clearTimeout(to); }
+  }
   return null;
 }
 
@@ -676,81 +666,115 @@ const SUMMARY_SYSTEM_PROMPT = [
   '- [poin-poin penting yang perlu diingat]',
 ].join('\n');
 
-async function llmSummary(provider, key, settings, enTranscript, idTranscript) {
-  const user = `Berikut transkrip percakapan rapat:\n\n=== BAHASA INGGRIS ===\n${enTranscript || ''}\n\n=== TERJEMAHAN INDONESIA ===\n${idTranscript || ''}`;
-  const ctl = new AbortController();
-  const to = setTimeout(() => { try { ctl.abort(); } catch { /* abaikan */ } }, 600000); // timeout 600 detik
+// —— Model AI yang dipakai, berurutan: bila satu dimatikan penyedia atau jatahnya habis, dipakai yang berikutnya ——
+// (Groq mematikan llama-3.x pada 16 Agustus 2026; Google mematikan gemini-2.0-flash pada 1 Juni 2026)
+const MODEL_LLM = {
+  gemini: ['gemini-flash-latest', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'],
+  groq: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
+  openai: ['gpt-4o-mini'],
+};
+const NAMA_AI = { gemini: 'Gemini', groq: 'Groq', openai: 'OpenAI' };
+// Panjang teks sekali kirim (huruf). Groq gratis hanya 8.000 token per menit, jadi harus dibagi kecil.
+const MUAT = { gemini: 400000, openai: 150000, groq: 11000 };
+
+/** Satu permintaan ke AI. Gagal -> { jenis, pesan, tunggu } */
+async function tanyaAI(prov, model, key, system, user, maks, signal) {
+  let r, v;
   try {
-    if (provider === 'gemini') {
-      const r = await fetch(`${GEMINI}/models/gemini-2.0-flash:generateContent`, {
-        method: 'POST', signal: ctl.signal,
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-        body: JSON.stringify({ contents: [{ parts: [{ text: SUMMARY_SYSTEM_PROMPT + '\n\n' + user }] }], generationConfig: { temperature: 0.3 } }),
+    if (prov === 'gemini') {
+      r = await fetch(`${GEMINI}/models/${model}:generateContent`, {
+        method: 'POST', signal, headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts: [{ text: user }] }] }),
       });
-      const v = await r.json().catch(() => ({}));
-      if (!r.ok) throw `API menolak (${r.status}): ${(v.error && v.error.message) || 'kesalahan tidak diketahui'}`;
-      const c = (((v.candidates || [])[0] || {}).content) || {};
-      const txt = c.parts ? c.parts.map(p => p.text || '').join('') : '';
-      if (!txt) throw 'Respons AI kosong.';
-      return txt;
-    }
-
-    let base, model;
-    if (provider === 'custom') {
-      base = (settings.custom_base_url || '').trim() || PROVIDER_BASE.groq;
-      model = (settings.custom_llm_model || '').trim() || 'gpt-4o-mini';
-    } else if (provider === 'openai') {
-      base = PROVIDER_BASE.openai; model = 'gpt-4o-mini';
     } else {
-      base = PROVIDER_BASE.groq; model = 'llama-3.3-70b-versatile';
+      const body = { model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] };
+      if (prov === 'groq') { body.max_completion_tokens = maks; body.reasoning_effort = 'low'; } else body.temperature = 0.3;
+      r = await fetch(`${PROVIDER_BASE[prov]}/chat/completions`, { method: 'POST', signal, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key }, body: JSON.stringify(body) });
     }
-
-    const body = { model, temperature: 0.3, messages: [{ role: 'system', content: SUMMARY_SYSTEM_PROMPT }, { role: 'user', content: user }] };
-    let r = await fetch(`${base}/chat/completions`, { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key }, body: JSON.stringify(body) });
-    let v = await r.json().catch(() => ({}));
-
-    // Fallback model Groq bila model utama ditolak
-    if (!r.ok && provider === 'groq') {
-      body.model = 'llama-3.1-8b-instant';
-      r = await fetch(`${base}/chat/completions`, { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key }, body: JSON.stringify(body) });
-      v = await r.json().catch(() => ({}));
-    }
-    if (!r.ok) throw `API menolak (${r.status}): ${(v.error && v.error.message) || 'kesalahan tidak diketahui'}`;
-    const c = (((v.choices || [])[0] || {}).message || {}).content;
-    if (!c) throw 'Respons AI kosong.';
-    return c;
-  } catch (e) {
-    if (typeof e === 'string') throw e;
-    if (e && e.name === 'AbortError') throw 'Waktu pembuatan ringkasan habis (timeout 600 detik).';
-    throw `Gagal terhubung: ${(e && e.message) || e} (periksa koneksi internet)`;
-  } finally { clearTimeout(to); }
-}
-
-// —— Pilih provider untuk notulen/terjemahan LLM: pakai kunci yang benar-benar tersedia ——
-// Urutan prioritas: provider ringkasan → provider STT aktif → groq → gemini → openai.
-// (di versi web tidak ada UI khusus provider ringkasan, jadi kunci yang tersedia yang dipakai)
-const PROVIDER_LLM = ['groq', 'gemini', 'openai'];
-function pickSummaryProvider(s) {
-  const pref = String((s && s.summary_provider) || 'groq');
-  const urut = [pref, String((s && s.stt_provider) || ''), 'groq', 'gemini', 'openai'];
-  for (const p of urut) {
-    if (PROVIDER_LLM.includes(p) && getKey(p)) return p;
+    v = await r.json().catch(() => ({}));
+  } catch (e) { throw { jenis: 'jaringan', pesan: e && e.name === 'AbortError' ? 'server terlalu lama menjawab' : 'koneksi internet terputus' }; }
+  if (r.ok) {
+    const isi = prov === 'gemini' ? (((((v.candidates || [])[0] || {}).content || {}).parts) || []).filter(p => !p.thought).map(p => p.text || '').join('') : (((v.choices || [])[0] || {}).message || {}).content;
+    const t = String(isi || '').replace(/<think>[\s\S]*?<\/think>/g, '').replace(/^\s*```(?:markdown|md)?\s*\n([\s\S]*?)\n```\s*$/, '$1').trim();
+    if (!t) throw { jenis: 'server', pesan: 'jawaban AI kosong' };
+    return t;
   }
-  return null;
+  const er = Array.isArray(v) ? (v[0] || {}).error : v.error, pesan = (er && er.message) || `kode ${r.status}`;
+  if (r.status === 401 || r.status === 403 || /api[ _]key/i.test(pesan)) throw { jenis: 'kunci', pesan: 'API key ditolak atau tidak valid' };
+  if (r.status === 413 || /too large|context length|token count exceeds/i.test(pesan)) throw { jenis: 'panjang', pesan: 'teks terlalu panjang' };
+  if (r.status === 429) throw { jenis: 'kuota', pesan: 'jatah penuh', tunggu: lamaTunggu(r.headers.get('retry-after'), pesan) || 30000 };
+  if (r.status === 404 || r.status === 400) throw { jenis: 'model', pesan: `model ${model}: ${pesan}`.slice(0, 200) };
+  throw { jenis: 'server', pesan: `server sedang sibuk (${r.status})` };
 }
 
-async function generateSummary(enTranscript, idTranscript) {
+/** Mencoba semua model milik satu penyedia; menunggu bila jatah per menit penuh. */
+async function tanyaPenyedia(prov, system, user, maks, kabar) {
+  const key = getKey(prov), mati = new Set(); let akhir = null;
+  for (let putaran = 1; putaran <= 5; putaran++) {
+    let tunggu = 0;
+    for (const model of MODEL_LLM[prov]) {
+      if (mati.has(model)) continue;
+      const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 180000);
+      try { return await tanyaAI(prov, model, key, system, user, maks, ctl.signal); }
+      catch (e) {
+        if (!e || !e.jenis) throw e;
+        akhir = e;
+        if (e.jenis === 'kunci' || e.jenis === 'panjang') throw e;
+        if (e.jenis === 'model' || (e.jenis === 'kuota' && e.tunggu > 120000)) { mati.add(model); continue; } // tak akan pulih dalam waktu dekat
+        const t = e.jenis === 'kuota' ? e.tunggu + 1000 : 3000 * putaran; tunggu = tunggu ? Math.min(tunggu, t) : t;
+      } finally { clearTimeout(to); }
+    }
+    if (mati.size === MODEL_LLM[prov].length || putaran === 5) break;
+    kabar(`${NAMA_AI[prov]}: ${akhir.pesan}. Dicoba lagi dalam ${Math.ceil(tunggu / 1000)} detik…`);
+    await new Promise(ok => setTimeout(ok, tunggu));
+  }
+  throw akhir;
+}
+
+const PROMPT_INTI = [
+  'Anda notulis rapat. Teks berikut adalah SATU BAGIAN dari transkrip rapat yang panjang.',
+  'Catat inti bagian ini dalam Bahasa Indonesia sebagai butir-butir singkat: topik yang dibahas, keputusan, tugas beserta penanggung jawab dan tenggat, angka, nama, dan tanggal.',
+  'Jangan mengarang. Jangan menyalin transkrip. Maksimal 15 butir. Keluarkan hanya butir-butirnya.',
+].join('\n');
+
+async function notulenDengan(prov, transkrip, waktu, kabar) {
+  let muat = MUAT[prov], teks = transkrip, ringkas = false;
+  for (let lapis = 0; lapis < 6; lapis++) {
+    if (teks.length <= muat) {
+      kabar(`${NAMA_AI[prov]} sedang menyusun notulen…`);
+      try { return await tanyaPenyedia(prov, SUMMARY_SYSTEM_PROMPT, `Tanggal/waktu rapat: ${waktu}\n\n${ringkas ? 'Berikut catatan inti tiap bagian rapat, berurutan. Gabungkan menjadi satu notulen utuh:' : 'Berikut transkrip percakapan rapat:'}\n\n${teks}`, 3000, kabar); }
+      catch (e) { if (e.jenis !== 'panjang') throw e; muat = Math.floor(teks.length / 2); }
+    }
+    const bagian = bagiTeks(teks, muat), inti = [];
+    for (let i = 0; i < bagian.length; i++) {
+      kabar(`Rapat panjang: ${NAMA_AI[prov]} membaca bagian ${i + 1} dari ${bagian.length}…`);
+      inti.push(`[Bagian ${i + 1}]\n` + await tanyaPenyedia(prov, PROMPT_INTI, bagian[i], 1200, kabar));
+    }
+    teks = inti.join('\n\n'); ringkas = true;
+  }
+  throw { jenis: 'panjang', pesan: 'teks terlalu panjang' };
+}
+
+// —— Penyedia yang kuncinya tersedia. Gemini didahulukan: muat transkrip panjang sekaligus ——
+const PROVIDER_LLM = ['gemini', 'groq', 'openai'];
+const penyediaLLM = () => PROVIDER_LLM.filter(p => getKey(p));
+
+async function generateSummary(enTranscript, idTranscript, waktu) {
   await ensureLic();
-  if (!String(enTranscript || '').trim() && !String(idTranscript || '').trim()) {
-    throw 'Transkrip percakapan masih kosong, belum ada yang bisa diringkas.';
+  // Satu bahasa saja: mengirim dua bahasa membuat teks dua kali lebih panjang tanpa menambah isi
+  const transkrip = String(enTranscript || '').trim() || String(idTranscript || '').trim();
+  if (!transkrip) throw 'Transkrip percakapan masih kosong, belum ada yang bisa diringkas.';
+  const urut = penyediaLLM();
+  if (!urut.length) throw 'Belum ada API Key yang bisa dipakai untuk notulen. Buka menu ⚙️ Pengaturan, lalu simpan kunci Gemini (disarankan) atau Groq.';
+  const kabar = m => emit('summary_progress', m), gagal = [];
+  for (const p of urut) {
+    try { return await notulenDengan(p, transkrip, waktu || new Date().toLocaleString('id-ID'), kabar); }
+    catch (e) {
+      if (!e || !e.jenis) throw e;
+      gagal.push(`${NAMA_AI[p]}: ${e.pesan}${e.jenis === 'kuota' && e.tunggu > 120000 ? ` (pulih sekitar ${Math.ceil(e.tunggu / 60000)} menit lagi)` : ''}`);
+    }
   }
-  const s = readSettings();
-  const provider = pickSummaryProvider(s);
-  if (!provider) {
-    throw 'Belum ada API Key yang bisa dipakai untuk notulen. Buka menu ⚙️ Pengaturan Provider, lalu simpan kunci Groq, Gemini, atau OpenAI.';
-  }
-  const key = getKey(provider);
-  return await llmSummary(provider, key, s, enTranscript, idTranscript);
+  throw gagal.join('; ') + '.' + (getKey('gemini') ? '' : ' Tambahkan kunci Gemini di ⚙️ Pengaturan sebagai cadangan gratis.');
 }
 
 function saveSummaryFile(content, format) {
@@ -791,7 +815,7 @@ const CMD = {
   resume_translate: async () => resumeTranslate(),
   is_running: async () => running,
   is_paused: async () => paused,
-  generate_meeting_summary: async a => generateSummary((a || {}).enTranscript, (a || {}).idTranscript),
+  generate_meeting_summary: async a => generateSummary((a || {}).enTranscript, (a || {}).idTranscript, (a || {}).waktu),
   open_external_url: async a => { window.open((a || {}).url, '_blank', 'noopener'); },
   save_summary_file: async a => saveSummaryFile((a || {}).content, (a || {}).format),
   export_txt_file: async a => {

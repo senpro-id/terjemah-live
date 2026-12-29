@@ -115,7 +115,7 @@
           <!-- 3. Gemini -->
           <div class="provider-card" data-provider="gemini" id="cardGemini">
             <div class="card-top">
-              <span class="card-title">✨ Google Gemini 2.0</span>
+              <span class="card-title">✨ Google Gemini</span>
               <span class="card-pill pill-purple">Wajib · Gratis</span>
             </div>
             <div class="card-desc">Multimodal audio Flash langsung dari Google. Kuota gratis tersedia setiap hari lewat Google AI Studio.</div>
@@ -187,7 +187,7 @@
           <!-- DETAIL: GEMINI -->
           <div id="detailGemini" class="detail-section hidden">
             <div class="detail-header-row">
-              <h3>Konfigurasi Google Gemini 2.0 Flash</h3>
+              <h3>Konfigurasi Google Gemini Flash</h3>
               <button class="btn-external-link" id="btnLinkGemini">
                 🔗 Buka Google AI Studio API Keys ↗
               </button>
@@ -339,8 +339,9 @@
       <div class="modal-body summary-body">
         <div id="summaryLoading" class="summary-loading hidden">
           <span class="spinner"></span>
-          <span>Sedang menyusun Notulensi Rapat profesional ke Bahasa Indonesia...</span>
+          <span id="summaryStatus">Menyusun notulen…</span>
         </div>
+        <div id="summaryMsg" class="key-hint-status hidden" aria-live="polite"></div>
         <textarea id="summaryText" class="summary-editor" placeholder="Hasil notulensi rapat akan muncul di sini..."></textarea>
       </div>
 
@@ -349,6 +350,7 @@
           <small class="muted-note">Format teks rapi dengan Ringkasan Eksekutif, Poin Pembahasan, & Action Items.</small>
         </div>
         <div class="footer-actions">
+          <button id="btnRegenerate" class="btn-action btn-ghost hidden">🔄 Buat Ulang</button>
           <button id="btnDownloadTxt" class="btn-action btn-secondary">💾 Ekspor Teks (.txt)</button>
           <button id="btnDownloadDocx" class="btn-action btn-primary">📄 Ekspor Dokumen Word (.docx)</button>
         </div>
